@@ -34,7 +34,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-Packages: `opencv-python`, `numpy`, `scikit-learn`
+Packages: `opencv-python`, `numpy`, `scikit-learn`, `threadpoolctl`
 
 ---
 
@@ -58,6 +58,9 @@ Packages: `opencv-python`, `numpy`, `scikit-learn`
 
 # မြန်မြန် စမ်းကြည့်ဖို့ frame ၁၀၀ ပဲ process လုပ်ခြင်း
 ./run.sh ../path/to/video.mp4 --no-display --output out.mp4 --max-frames 100
+
+# CPU thread ကို 4 thread ပဲ ကန့်သတ်ခြင်း
+./run.sh ../path/to/video.mp4 --no-display --output out.mp4 --threads 4
 ```
 
 Preview window သုံးချင်ရင် `--no-display` ကို မထည့်ပါနဲ့။ Display မရှိတဲ့ environment မှာတော့ script က အလိုအလျောက် headless mode ကို ပြောင်းပေးပါတယ်။
@@ -84,6 +87,7 @@ cd src_python
 | `--threshold` | `65` | $\lambda_1$ map ပေါ်က binary threshold (0–255) |
 | `--min-area` | `250` | သိမ်းထားမယ့် contour အနည်းဆုံး area (small-image pixel ယူနစ်) |
 | `--max-frames` | `0` | အများဆုံး process လုပ်မယ့် frame အရေအတွက် (`0` = အားလုံး) |
+| `--threads` | မကန့်သတ် | OpenCV / NumPy / BLAS / FastICA သုံးမယ့် CPU thread အများဆုံးအရေအတွက် (`>= 1`) |
 
 ---
 
@@ -139,6 +143,29 @@ Paper မှာလို width/height ကို တစ်ဝက်ချုံ�
 - `--no-display` → GUI မလိုဘဲ run လုပ်တယ် (server/SSH/headless အတွက်)။
 - `--max-frames 100` → video ရဲ့ ပထမ frame ၁၀၀ ပဲ စမ်းပြီး parameter ချိန်ညှိရလွယ်တယ်။
 
+### 7. `--threads` (default: မကန့်သတ်)
+
+CPU thread အသုံးပြုမှုကို ကန့်သတ်ချင်ရင် `--threads N` ပေးပါ။ `N` က `1` နဲ့အထက် ဖြစ်ရပါမယ်။
+
+```bash
+./run.sh video.mp4 --no-display --output out.mp4 --threads 2
+./run.sh video.mp4 --no-display --output out.mp4 --threads=4
+```
+
+ဒီ option က အောက်ပါ thread အသုံးပြုမှုတွေကို ကန့်သတ်ပါတယ်:
+
+- **OpenCV** — `cv2.setNumThreads(N)` (filter, resize, morphology စသည်)
+- **NumPy / BLAS / OpenMP / MKL** — `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS` ကို import မလုပ်ခင် set လုပ်ခြင်း
+- **scikit-learn / FastICA** — `threadpoolctl` ဖြင့် runtime မှာ thread limit ချခြင်း
+
+**ဘယ်အချိန်သုံးသင့်လဲ**
+- အခြား app / server process တွေနဲ့ CPU မျှဝေသုံးရင် → `--threads 2` သို့မဟုတ် `3`
+- CPU အပြည့်အသုံးချပြီး fan/heat မလိုချင်ရင် → `--threads 1`–`2`
+- Background မှာ job များစွာ တစ်ပြိုင်နက် run ချင်ရင် → job တစ်ခုချင်းစီကို thread နည်းနည်းသတ်မှတ်ပါ
+- **မထည့်ရင်** available CPU core အားလုံးကို အသုံးချပြီး အမြန်ဆုံးဖြစ်ပါတယ်။
+
+> **မှတ်ချက်:** Thread နည်းလေ အမြန်နှုန်း နည်းလာနိုင်ပါတယ် (အထူးသဖြင့် `--threads 1`)။ ဒါပေမယ့် result (boxes) ကတော့ thread အရေအတွက်ပေါ် မူတည်ပြီး မပြောင်းလဲပါဘူး။
+
 ---
 
 ## Tuning Workflow (အကြံပြုနည်းလမ်း)
@@ -151,6 +178,7 @@ Paper မှာလို width/height ကို တစ်ဝက်ချုံ�
    - Box များလွန်း / noise box များ → `--threshold` တင်ပါ (75–100)၊ `--min-area` တင်ပါ၊ `--alpha` တင်ပါ (1.8–2.5)။
    - Object လွတ်နေတယ် → `--threshold` လျှော့ပါ (40–55)၊ `--min-area` လျှော့ပါ၊ `--scale` တင်ပါ (0.6–0.75)။
    - Frame rate နည်းလွန်း → `--scale` လျှော့ပါ (0.35–0.4)၊ `--iters` လျှော့ပါ (10–15)။
+   - CPU အသုံးများလွန်း / အခြား app နှေးနေတယ် → `--threads 2` သို့မဟုတ် `--threads 3` ဖြင့် ကန့်သတ်ပါ။
    - Box ခွဲထွက်နေတယ် (object တစ်ခုကို box နှစ်ခု) → `--iters` တင်ကြည့်ပါ (25–40)၊ `--alpha` နည်းနည်းတင်ကြည့်ပါ။
 3. **တစ်ခါကို parameter တစ်ခုပဲ ပြောင်းပြီး နှိုင်းယှဉ်ပါ**
 4. **အဆင်ပြေတဲ့တန်ဖိုးတွေကို မှတ်ထားပြီး run.sh command မှာ အမြဲထည့်ပါ**

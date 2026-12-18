@@ -3,6 +3,7 @@
 #   ./run.sh                          -> webcam (source 0)
 #   ./run.sh video.mp4                -> video file
 #   ./run.sh video.mp4 --no-display --output out.mp4
+#   ./run.sh video.mp4 --no-display --output out.mp4 --threads 4
 # Relative paths (input and --output) are resolved from the current directory,
 # so the output video is written in the directory where run.sh is invoked.
 set -euo pipefail

@@ -21,11 +21,55 @@ import os
 import sys
 import time
 import warnings
+from contextlib import nullcontext
+
+# Limit CPU threads before importing NumPy / OpenCV / scikit-learn so that
+# OpenBLAS / OpenMP / MKL pick up the setting during initialization.
+_THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+)
+
+
+def _preset_thread_env(argv=None) -> None:
+    """Pre-scan argv for --threads and export thread-limit env vars."""
+    argv = sys.argv[1:] if argv is None else list(argv)
+    threads = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--threads" and i + 1 < len(argv):
+            try:
+                threads = int(argv[i + 1])
+            except ValueError:
+                threads = None
+            i += 2
+            continue
+        if arg.startswith("--threads="):
+            try:
+                threads = int(arg.split("=", 1)[1])
+            except ValueError:
+                threads = None
+        i += 1
+    if threads is not None and threads > 0:
+        for var in _THREAD_ENV_VARS:
+            os.environ[var] = str(threads)
+
+
+_preset_thread_env()
 
 import cv2
 import numpy as np
 from sklearn.decomposition import FastICA
 from sklearn.exceptions import ConvergenceWarning
+
+try:
+    from threadpoolctl import threadpool_limits
+except ImportError:  # pragma: no cover - threadpoolctl is a sklearn dependency
+    threadpool_limits = None
 
 
 # ---------------------------------------------------------------------------
@@ -256,6 +300,16 @@ def parse_source(value: str):
         return value
 
 
+def positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}")
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer (>= 1)")
+    return number
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Detect moving objects with the Tu et al. (2015) pipeline."
@@ -298,6 +352,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--max-frames", type=int, default=0,
         help="Stop after N frames (0 = process all)",
     )
+    parser.add_argument(
+        "--threads", type=positive_int, default=None,
+        metavar="N",
+        help=(
+            "Limit CPU threads used by OpenCV / NumPy / BLAS / FastICA to N "
+            "(default: no limit, use all available CPUs)"
+        ),
+    )
     return parser
 
 
@@ -307,6 +369,20 @@ def main(argv=None):
 
     if not (0.0 < args.scale <= 1.0):
         raise ValueError("--scale must be in (0, 1]")
+
+    # Apply CPU thread limit to OpenCV and the numerical libraries.
+    if args.threads is not None:
+        os.environ.update({var: str(args.threads) for var in _THREAD_ENV_VARS})
+        try:
+            cv2.setNumThreads(args.threads)
+        except Exception:
+            pass
+
+    thread_ctx = (
+        threadpool_limits(limits=args.threads)
+        if args.threads is not None and threadpool_limits is not None
+        else nullcontext()
+    )
 
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
@@ -332,81 +408,84 @@ def main(argv=None):
     start_time = time.perf_counter()
 
     try:
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-
-            frame_count += 1
-            h, w = frame.shape[:2]
-
-            # Halve width and height as done in Sec. 3 of the paper
-            w_small = max(1, int(round(w * args.scale)))
-            h_small = max(1, int(round(h * args.scale)))
-            small_bgr = cv2.resize(
-                frame, (w_small, h_small), interpolation=cv2.INTER_AREA
-            )
-            gray_small = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
-
-            vis = frame.copy()
-            boxes = []
-
-            if prev_gray_small is not None:
-                curr_flow = horn_schunck(
-                    prev_gray_small, gray_small,
-                    alpha=args.alpha, n_iter=args.iters,
-                )
-                if prev_flow is not None:
-                    boxes, lam1_map, mask = detect_moving_boxes(
-                        frame, prev_flow, curr_flow,
-                        thresh_val=args.threshold,
-                        min_area=args.min_area,
-                        small_bgr=small_bgr,
-                    )
-                    for (x, y, bw, bh) in boxes:
-                        cv2.rectangle(vis, (x, y), (x + bw, y + bh), (0, 255, 0), 2)
-                        cv2.putText(
-                            vis, "Moving", (x, max(20, y - 6)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2,
-                        )
-
-                    if show_windows:
-                        cv2.imshow("lambda1_map", lam1_map)
-                        cv2.imshow("combined_mask", mask)
-
-                prev_flow = curr_flow
-
-            prev_gray_small = gray_small
-
-            if args.output and not writer_failed:
-                if writer is None:
-                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                    writer = cv2.VideoWriter(args.output, fourcc, fps_in, (w, h))
-                    if not writer.isOpened():
-                        writer_failed = True
-                        print(
-                            f"Warning: cannot open output video '{args.output}'",
-                            file=sys.stderr,
-                        )
-                if not writer_failed:
-                    writer.write(vis)
-
-            if show_windows:
-                try:
-                    cv2.imshow("Tu2015_BiologicallyInspired_Motion", vis)
-                    key = cv2.waitKey(1) & 0xFF
-                except cv2.error:
-                    show_windows = False
-                    print(
-                        "GUI unavailable; continuing without preview windows.",
-                        file=sys.stderr,
-                    )
-                    key = 255
-                if key == ord("q") or key == 27:
+        with thread_ctx:
+            while True:
+                ret, frame = cap.read()
+                if not ret:
                     break
 
-            if args.max_frames and frame_count >= args.max_frames:
-                break
+                frame_count += 1
+                h, w = frame.shape[:2]
+
+                # Halve width and height as done in Sec. 3 of the paper
+                w_small = max(1, int(round(w * args.scale)))
+                h_small = max(1, int(round(h * args.scale)))
+                small_bgr = cv2.resize(
+                    frame, (w_small, h_small), interpolation=cv2.INTER_AREA
+                )
+                gray_small = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
+
+                vis = frame.copy()
+                boxes = []
+
+                if prev_gray_small is not None:
+                    curr_flow = horn_schunck(
+                        prev_gray_small, gray_small,
+                        alpha=args.alpha, n_iter=args.iters,
+                    )
+                    if prev_flow is not None:
+                        boxes, lam1_map, mask = detect_moving_boxes(
+                            frame, prev_flow, curr_flow,
+                            thresh_val=args.threshold,
+                            min_area=args.min_area,
+                            small_bgr=small_bgr,
+                        )
+                        for (x, y, bw, bh) in boxes:
+                            cv2.rectangle(
+                                vis, (x, y), (x + bw, y + bh), (0, 255, 0), 2
+                            )
+                            cv2.putText(
+                                vis, "Moving", (x, max(20, y - 6)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2,
+                            )
+
+                        if show_windows:
+                            cv2.imshow("lambda1_map", lam1_map)
+                            cv2.imshow("combined_mask", mask)
+
+                    prev_flow = curr_flow
+
+                prev_gray_small = gray_small
+
+                if args.output and not writer_failed:
+                    if writer is None:
+                        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                        writer = cv2.VideoWriter(args.output, fourcc, fps_in, (w, h))
+                        if not writer.isOpened():
+                            writer_failed = True
+                            print(
+                                f"Warning: cannot open output video '{args.output}'",
+                                file=sys.stderr,
+                            )
+                    if not writer_failed:
+                        writer.write(vis)
+
+                if show_windows:
+                    try:
+                        cv2.imshow("Tu2015_BiologicallyInspired_Motion", vis)
+                        key = cv2.waitKey(1) & 0xFF
+                    except cv2.error:
+                        show_windows = False
+                        print(
+                            "GUI unavailable; continuing without preview windows.",
+                            file=sys.stderr,
+                        )
+                        key = 255
+                    if key == ord("q") or key == 27:
+                        break
+
+                if args.max_frames and frame_count >= args.max_frames:
+                    break
     except KeyboardInterrupt:
         pass
     finally:
