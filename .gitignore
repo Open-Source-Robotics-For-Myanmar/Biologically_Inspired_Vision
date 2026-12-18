@@ -1,0 +1,2 @@
+src_python/.venv/*
+!src_python/.venv/.gitkeep
